@@ -1,0 +1,962 @@
+//////////////////////////////////detrend
+var add_Bands = function(image) {
+  return image.addBands(ee.Image(1).rename("constant")).addBands(image.metadata('system:time_start')
+                                                                 .divide(1000 * 60 * 60 * 24 * 365).rename("t")).copyProperties(image,['system:time_start','year','month'])
+}
+
+var detrend = function(imgecol,aimband) {
+  var imgecol = imgecol.map(add_Bands)
+  
+  var independents = ee.List(['constant', 't']);
+  
+  // Name of the dependent variable.
+  var dependent = imgecol.first().bandNames().get(0)
+  var dependent = ee.String(dependent)
+  // Compute a linear trend.  This will have two bands: 'residuals' and 
+  // a 2x1 band called coefficients (columns are for dependent variables).
+  var trend = imgecol.select(independents.add(dependent))
+  .reduce(ee.Reducer.linearRegression(independents.length(), 1));
+  // Map.addLayer(trend, {}, 'trend array image');
+  
+  // Flatten the coefficients into a 2-band image
+  var coefficients = trend.select('coefficients')
+  .arrayProject([0])
+  .arrayFlatten([independents]);
+  // Compute a de-trended series.
+  var detrended = imgecol.map(function(image) {
+    return image.select(dependent).subtract(
+      image.select(independents).multiply(coefficients).reduce('sum'))
+    .rename(dependent)
+    .copyProperties(image,['system:time_start','system:time_end'])
+  });
+  
+  return detrended
+}
+//detrend by other methods
+//detrend by non-linear
+function detrend_nonlin(collection){   
+   
+   function addVariables(image){
+        var date = ee.Date(image.get('system:time_start'))
+        var years = date.difference(ee.Date('1970-01-01'), 'year')
+        var t = ee.Image(years).rename('t')
+        var t2 = ee.Image(years).pow(ee.Image(2)).rename('t2').toFloat()
+        var t3 = ee.Image(years).pow(ee.Image(3)).rename('t3').toFloat()
+        
+        return image.addBands(ee.Image.constant(1)).addBands(t).addBands(t2)
+                .addBands(t3).toDouble()}
+
+function remove_trend(image){
+       var detrended = image.select(dependent).subtract(image.select(independents).multiply(coefficients).reduce('sum'))
+            .rename('detrend').copyProperties(image, ['system:time_start'])
+        return image.addBands(detrended)}
+   
+    var idps = ['constant', 't', 't2', 't3']
+    var independents = ee.List(idps)
+    var img = collection.first()
+    var bn = img.bandNames().get(0)
+    var dependent = ee.String(bn)
+    
+    var coll = collection.map(addVariables)
+    
+   var  trend = coll.select(independents.add(dependent)).reduce(ee.Reducer.linearRegression(independents.length(), 1))
+    
+    var coefficients = trend.select('coefficients').arrayProject([0]).arrayFlatten([independents])
+    
+    var detrended = coll.map(remove_trend)
+    return detrended.select('detrend')}
+//////////////////////////////////rolling_detrend
+//rolling_mean
+  function rolling_mean(ic){
+        var fit_period = 5 * 365
+        var window_unit = 'day'
+        var len_sides = 912
+        
+    function apply_roller(dates){
+        function roller(t){
+            var t_d = ee.Date(t)
+            var window = ic.filterDate(t_d.advance(-len_sides,window_unit),t_d.advance(len_sides,window_unit))
+           var img = window.reduce(ee.Reducer.mean())
+            var data = ee.Image(window.filterDate(t_d).first())
+            
+            var out = data.subtract(img)
+            var out = out.set('system:time_start', t)
+            return out }
+        
+        vals = dates.map(roller)
+        return vals}
+    
+    var dates = ee.List(ic.aggregate_array('system:time_start'))
+    var vals = apply_roller(dates)
+  return ee.ImageCollection.fromImages(vals)
+  }    
+//rolling_linear
+ function rolling_linear(ic){
+        var fit_period = 5 * 365
+        var window_unit = 'day'
+        var len_sides = 912
+        
+    function apply_roller(dates){
+        function roller(t){
+            var t_d = ee.Date(t)
+            var window = ic.filterDate(t_d.advance(-len_sides,window_unit),t_d.advance(len_sides,window_unit))
+            
+            var dt = detrend(window)
+            var img = ee.Image(dt.filterDate(t_d).first())
+            
+            return img.set('system:time_start', t)
+            }
+        
+        vals = dates.map(roller)
+        return vals}
+    
+    var dates = ee.List(ic.aggregate_array('system:time_start'))
+    var vals = apply_roller(dates)
+  return ee.ImageCollection.fromImages(vals)
+  }    
+
+
+
+//////////deseason by daily mean
+//add the day of year
+//
+
+function deseason_daily(ic){
+  
+  function addDayOfYear(image) {
+  var doy = ee.Date(image.get('system:time_start')).getRelative('day', 'year');
+  var DOY = ee.Number(doy.int())
+  return image.set('day_of_year', DOY);
+}
+  
+  var ic = ic.map(addDayOfYear)
+function remove_lt_daily_mean(image){
+  var DOY = ee.Date(image.get('day_of_year'))
+  var sub_mean = ic.filter(ee.Filter.eq('day_of_year', DOY)).mean()
+    return image.divide(sub_mean).copyProperties(image,['system:time_start','day_of_year']) }
+
+  return ic.map(remove_lt_daily_mean)
+}
+///////////////////////////fit harmon
+function fit_harmon(ic){
+
+// The number of cycles per year to model.
+var harmonics = 3;
+
+// Make a list of harmonic frequencies to model.  
+// These also serve as band name suffixes.
+var harmonicFrequencies = ee.List.sequence(1, harmonics);
+
+// Function to get a sequence of band names for harmonic terms.
+var getNames = function(base, list) {
+  return ee.List(list).map(function(i) { 
+    return ee.String(base).cat(ee.Number(i).int());
+  });
+};
+// Construct lists of names for the harmonic terms.
+var cosNames = getNames('cos_', harmonicFrequencies);
+var sinNames = getNames('sin_', harmonicFrequencies);
+
+// Independent variables.
+var independents = ee.List(['constant', 't'])
+  .cat(cosNames).cat(sinNames);
+
+var addConstant = function(image) {
+  return image.addBands(ee.Image(1));
+};
+
+// Function to add a time band.
+var addTime = function(image) {
+  // Compute time in fractional years since the epoch.
+  var date = ee.Date(image.get('system:time_start'));
+  var years = date.difference(ee.Date('1970-01-01'), 'year');
+  var timeRadians = ee.Image(years.multiply(2 * Math.PI));
+  return image.addBands(timeRadians.rename('t').float());
+};
+
+// Function to compute the specified number of harmonics
+// and add them as bands.  Assumes the time band is present.
+var addHarmonics = function(freqs) {
+  return function(image) {
+    // Make an image of frequencies.
+    var frequencies = ee.Image.constant(freqs);
+    // This band should represent time in radians.
+    var time = ee.Image(image).select('t');
+    // Get the cosine terms.
+    var cosines = time.multiply(frequencies).cos()
+      .rename(cosNames);
+    // Get the sin terms.
+    var sines = time.multiply(frequencies).sin()
+      .rename(sinNames);
+    return image.addBands(cosines).addBands(sines);
+  };
+};
+
+var ic = ic.map(addConstant)
+  .map(addTime)
+  .map(addHarmonics(harmonicFrequencies));
+  
+var dependent = ic.first().bandNames().get(0)
+
+var harmonicTrend = ic
+  .select(independents.add(dependent))
+  .reduce(ee.Reducer.linearRegression(independents.length(), 1));
+
+// Turn the array image into a multi-band image of coefficients.
+var harmonicTrendCoefficients = harmonicTrend.select('coefficients')
+  .arrayProject([0])
+  .arrayFlatten([independents]);
+
+// Compute fitted values.
+var fittedHarmonic = ic.map(function(image) {
+  return image.addBands(
+    image.select(independents)
+      .multiply(harmonicTrendCoefficients)
+      .reduce('sum')
+      .rename('fitted')).select("fitted");
+});
+
+  return fittedHarmonic
+}
+//
+// Function to deseasonalize an image collection
+function deseasonalizeCollection(ic, bandName) {
+  // Function to add the day of the year as a property to each image
+  function addDayOfYear(image) {
+    var doy = ee.Date(image.get('system:time_start')).getRelative('day', 'year');
+    var DOY = ee.Number(doy.int());
+    return image.set('day_of_year', DOY);
+  }
+
+  // Add the day of the year property to each image in the collection
+  var icWithDOY = ic.map(addDayOfYear);
+  
+  // Generate a list of unique DOYs present in the image collection
+  var uniqueDOYs = ee.List(icWithDOY.aggregate_array('day_of_year')).distinct();
+  
+  // Create mean images for each DOY and assemble them into an image collection
+  var meanDailyCollection = ee.ImageCollection.fromImages(
+    uniqueDOYs.map(function (doy) {
+      doy = ee.Number(doy); // Ensure DOY is treated as a number
+      var dailyMean = icWithDOY.filter(ee.Filter.eq('day_of_year', doy)).mean().rename("season");
+      return dailyMean.set('day_of_year', doy);
+    })
+  );
+
+  // Define the join filter
+  var filtereq = ee.Filter.equals({
+    leftField: 'day_of_year',
+    rightField: 'day_of_year',
+  });
+  
+  // Apply the join
+  var join = ee.Join.saveFirst({
+    matchKey: 'match',
+  });
+  
+  // Perform the join
+  var joinedCollection = ee.ImageCollection(join.apply(icWithDOY, meanDailyCollection, filtereq))
+    .map(function(image) {
+      var matchedImage = ee.Image(image.get('match'));
+      return image.addBands(matchedImage);
+    });
+
+  // Subtract the seasonal mean from each image in the collection
+  var deseasonalizedCollection = joinedCollection.map(function(image) {
+    return image.addBands(
+      image.expression('(a1 - b1)', {
+        a1: image.select(bandName),
+        b1: image.select('season'),
+      }).rename('fitted')).select('fitted');
+  });
+
+  return deseasonalizedCollection;
+}
+/////////////////////////////////////////////////////////////////////lambda calculation
+var get_lamda = function(ic){
+  
+  var ic = ee.ImageCollection(ic)
+  var  l = ic.toList(ic.size())
+  
+  var dt = l.slice(0,l.size().subtract(1))   
+  var dtp1 = l.slice(1,l.size()) 
+  
+  var create_collection = function(i) {
+    var x0 = ee.Image(dt.get(i)).rename('xt').set('system:index', ee.Number(i).format('%s'))
+    var x1 = ee.Image(dtp1.get(i)).rename('xtp1').set('system:index', ee.Number(i).format('%s'))
+    var dx = ee.Image(x1.subtract(x0)).rename('dx').set('system:index', ee.Number(i).format('%s'))
+    var constant = ee.Image(1).rename('constant').set('system:index', ee.Number(i).format('%s'))
+    return constant.addBands(x0).addBands(x1).addBands(dx)
+  }  
+  
+  var  seq = ee.List.sequence(0, dt.size().subtract(1)) 
+  var  data = ee.ImageCollection.fromImages(seq.map(create_collection)) 
+  
+  var fit = data.select(['constant', 'xt', 'dx']).reduce(ee.Reducer.linearRegression({numX:2, numY:1}))
+  var slope_kappa = fit.select(['coefficients']).arrayProject([0]).arrayFlatten([['constant', 'trend']]).select('trend')
+  
+  var fit = data.select(['constant', 'xt', 'xtp1']).reduce(ee.Reducer.linearRegression({numX:2, numY:1}))
+  var slope_xt = fit.select(['coefficients']).arrayProject([0]).arrayFlatten([['constant', 'trend']]).select('trend')
+  
+  var kappa_fix = slope_kappa.add(1)
+  var lambda_kappa = kappa_fix.log().rename('lambda_kappa')
+  var lambda_xt = slope_xt.log().rename('lambda_xt')
+  
+  function create_resid_kappa(image){
+    var resid = image.select('dx').subtract(image.select('xt').multiply(slope_kappa)).rename('resid')
+    return resid }
+  
+  var resid_kappa = data.map(create_resid_kappa)
+  var sigma_kappa = resid_kappa.reduce(ee.Reducer.stdDev())
+  
+  function create_resid_xt(image){
+    var resid = image.select('xtp1').subtract(image.select('xt').multiply(slope_xt)).rename('resid')
+    return resid}
+  var resid_xt = data.map(create_resid_xt)
+  var sigma_xt = resid_xt.reduce(ee.Reducer.stdDev())
+  
+  return lambda_xt.addBands(sigma_xt).addBands(slope_xt)
+}
+////////////////////////////////////////////////////////////////
+  function get_lt_lambda(ic){
+    
+    var result = get_lamda(ic)
+    var  sigma_xt = result.select("resid_stdDev")
+    var  lambda_xt = result.select("lambda_xt")
+    var  lt_var = ic.reduce(ee.Reducer.variance(), 4)
+    var  ex = ee.Image(1).subtract(sigma_xt.pow(2).divide(lt_var)) 
+    var lambda_variance = ex.log().multiply(0.5)
+    return lambda_variance.rename("lambda_var")
+  }
+///////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////
+  var mask_image_bit = function (imagecol,maskband,bit) {
+    
+    function mask_(image) {
+      // Bits 3 and 5 are cloud shadow and cloud, respectively.
+      var cloudShadowBitMask = (1 << bit);
+      // Get the pixel QA band.
+      var qa = image.select(maskband);
+      // Both flags should be set to zero, indicating clear conditions.
+      var mask = qa.bitwiseAnd(cloudShadowBitMask).lte(1)
+      return image.updateMask(mask);
+    }
+    
+    return imagecol.map(mask_)
+  }
+
+//////////////////////////////////////
+  var rename_new = function(imagecol,odd,newname){
+    
+    var rn = function(image){
+      return image.select(odd).rename(newname)
+    }
+    
+    return imagecol.map(rn)
+  }
+//calculate the KNDVI
+function kNDVI(image){
+    var ndvi2 = image.multiply(0.0001)
+    return ndvi2.set('system:time_start', image.get('system:time_start'))}
+//
+var reproject_mean = function (image){
+var image =  image.reproject({
+    crs: 'EPSG:4326',
+    scale: 25000
+  }) //questions:about the reproject and resample
+return image
+}
+//
+function join_c(c1, c2){
+    var on='system:index'
+    var filt = ee.Filter.equals({leftField : on, rightField : on}) 
+    var innerJoin = ee.Join.inner() 
+    var innerJoined = innerJoin.apply(c1, c2, filt) 
+    
+    function combine_joined(feature){
+        return ee.Image.cat(feature.get('primary'), feature.get('secondary'))}
+    
+    var joined_collect = ee.ImageCollection(innerJoined.map(combine_joined))
+    return joined_collect}
+//
+function simple_difference(ic, b1, b2){
+
+    var outname='dif'
+    
+    function sub(image){
+        var i1 = image.select(b1)
+        var i2 = image.select(b2)
+        return i1.subtract(i2).rename(outname)
+        .set('system:time_start', image.get('system:time_start'))
+        .set('system:footprint', image.get('system:footprint'))}
+        
+    return ic.map(sub)}
+/////////////////////////////////////////////
+////////////////////////////////////////////
+////////////////////////////////////////////
+  var mask_image_bit = function (imagecol,maskband,bit) {
+    
+    function mask_(image) {
+      // Bits 3 and 5 are cloud shadow and cloud, respectively.
+      var cloudShadowBitMask = (1 << bit);
+      // Get the pixel QA band.
+      var qa = image.select(maskband);
+      // Both flags should be set to zero, indicating clear conditions.
+      var mask = qa.bitwiseAnd(cloudShadowBitMask).lte(1)
+      return image.updateMask(mask);
+    }
+    
+    return imagecol.map(mask_)
+  }
+//
+function KNDVI(image){
+  return image.select("NDVI").multiply(0.0001).pow(2).tanh().rename("KNDVI")  
+  .set('system:time_start', image.get('system:time_start'))
+}
+
+//
+var rename_new = function(imagecol,odd,newname){
+  
+  var rn = function(image){
+    return image.select(odd).rename(newname)
+  }
+  
+  return imagecol.map(rn)
+}
+//
+var get_AR = function(ic){
+  
+  var ic = ee.ImageCollection(ic)
+  var  l = ic.toList(ic.size())
+  
+  var dt = l.slice(0,l.size().subtract(1))   
+  var dtp1 = l.slice(1,l.size()) 
+  
+  var create_collection = function(i) {
+    var x0 = ee.Image(dt.get(i)).rename('xt').set('system:index', ee.Number(i).format('%s'))
+    var x1 = ee.Image(dtp1.get(i)).rename('xtp1').set('system:index', ee.Number(i).format('%s'))
+    var dx = ee.Image(x1.subtract(x0)).rename('dx').set('system:index', ee.Number(i).format('%s'))
+    var constant = ee.Image(1).rename('constant').set('system:index', ee.Number(i).format('%s'))
+    return constant.addBands(x0).addBands(x1).addBands(dx)
+  }  
+  
+  var  seq = ee.List.sequence(0, dt.size().subtract(1)) 
+  var  data = ee.ImageCollection.fromImages(seq.map(create_collection)) 
+  
+  var fit = data.select(['constant', 'xt', 'xtp1']).reduce(ee.Reducer.linearRegression({numX:2, numY:1}))
+  var slope_xt = fit.select(['coefficients']).arrayProject([0]).arrayFlatten([['constant', 'trend']]).select('trend')
+  
+  return slope_xt.rename("AR1")
+}
+//
+var get_AR = function(ic){
+  
+  var ic = ee.ImageCollection(ic)
+  var  l = ic.toList(ic.size())
+  
+  var dt = l.slice(0,l.size().subtract(1))   
+  var dtp1 = l.slice(1,l.size()) 
+  
+  var create_collection = function(i) {
+    var x0 = ee.Image(dt.get(i)).rename('xt').set('system:index', ee.Number(i).format('%s'))
+    var x1 = ee.Image(dtp1.get(i)).rename('xtp1').set('system:index', ee.Number(i).format('%s'))
+    var dx = ee.Image(x1.subtract(x0)).rename('dx').set('system:index', ee.Number(i).format('%s'))
+    var constant = ee.Image(1).rename('constant').set('system:index', ee.Number(i).format('%s'))
+    return constant.addBands(x0).addBands(x1).addBands(dx)
+  }  
+  
+  var  seq = ee.List.sequence(0, dt.size().subtract(1)) 
+  var  data = ee.ImageCollection.fromImages(seq.map(create_collection)) 
+  
+  var fit = data.select(['constant', 'xt', 'xtp1']).reduce(ee.Reducer.linearRegression({numX:2, numY:1}))
+  var slope_xt = fit.select(['coefficients']).arrayProject([0]).arrayFlatten([['constant', 'trend']]).select('trend')
+  
+  return slope_xt.rename("AR1")
+}
+//
+var getTimeVar = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = data.reduce(ee.Reducer.variance()).rename('Var');
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+var getTimeAR1 = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = get_AR(data).rename('AR1');
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+var getTimeskew = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = data.reduce(ee.Reducer.skew()).rename('skew');
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+var getTimekurt = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = data.reduce(ee.Reducer.kurtosis()).rename('kurt');
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+var getTime_lambdaAR1 = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = get_lamda(data).select("trend").log().rename("lambda_AR1")
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+var getTime_lambdavar = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = get_lt_lambda(data).rename("lambda_var")
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//
+//
+var getTime_VI = function(imageCollection, startYear, endYear, windowSize) {
+  // 生成年份列表
+  var years = ee.List.sequence(startYear+2, endYear-3);
+  
+  // 定义 lambda_time 函数
+  var lambda_time = function(year) {
+    // 将年份转换为日期
+    var date = ee.Date.fromYMD(year, 1, 1);
+    
+    // 获取指定时间窗口内的数据
+    var data = imageCollection.filterDate(date.advance(-windowSize, 'year'), date.advance(windowSize + 1, 'year'));
+    
+    // 计算 lambda
+    var lambda = data.mean()
+    
+    // 设置时间属性和年份属性
+    return lambda.set('system:time_start', date.millis()).set('year', year).toDouble()
+  };
+  
+  // 对年份列表应用 lambda_time 函数
+  var timeLambdaCollection = years.map(lambda_time);
+  
+  // 返回结果集合
+  return ee.ImageCollection(timeLambdaCollection);
+};
+//VI\
+var GOSIF_Time = ee.FeatureCollection("projects/ee-california-resilience/assets/Time_GOSIF");
+var list = ee.data.listAssets('projects/ee-california-resilience/assets/GOSIF_datasets_8days')['assets']
+.map(function(d) { return d.name })
+
+var list = ee.ImageCollection(list)
+
+function imageCollectionToImage(imageCollection) {
+  // 使用 ImageCollection 的第一个影像作为初始影像
+  var firstImage = ee.Image(imageCollection.first());
+
+  // 添加剩余的影像作为波段
+  var combinedImage = imageCollection.iterate(function (image, previous) {
+    // 将当前影像转换为 ee.Image 类型，以便使用 addBands 方法
+    return ee.Image(previous).addBands(ee.Image(image));
+  }, firstImage);
+
+  // 返回合并后的影像
+  return ee.Image(combinedImage);
+}
+
+var list = imageCollectionToImage(list)
+//
+function image_to_ic(image,table) {
+var numList = ee.List.sequence(0, table.size().add(-1))
+
+var b = ee.Number(table.size())
+var tableList = table.toList(b)
+var imgList = numList.map(function(num){
+  var fea = ee.Feature(tableList.get(num))
+
+  var final = ee.Image(image.select(ee.Number(num))).rename("SIF").toDouble()
+  .set("system:time_start", fea.get('systm__'))
+  
+  return final
+})
+
+return ee.ImageCollection(imgList)
+}
+
+var GOSIF = image_to_ic(list,GOSIF_Time)
+//
+var reproject_mean = function (image){
+var image =  image.reproject({
+    crs: 'EPSG:4326',
+    scale: 6000
+  }) //questions:about the reproject and resample
+return image
+}
+//
+var stratdate = "2019-01-01"
+var enddate = "2023-12-31"
+
+var SIF = GOSIF.filterDate(stratdate,enddate)
+var VI = SIF.map(reproject_mean)
+
+/////////de+de
+var detrend_ic = detrend(VI,"SIF")
+
+var de_de = deseasonalizeCollection(detrend_ic,"SIF")
+//
+
+var AR1 = get_AR(de_de).rename('AR1').toDouble();
+
+var Var = de_de.reduce(ee.Reducer.variance()).rename('Var').toDouble()
+
+var Skew = de_de.reduce(ee.Reducer.kurtosis()).rename('kurt').toDouble();
+
+var Kurt = de_de.reduce(ee.Reducer.kurtosis()).rename('kurt').toDouble()
+
+var lambdaar1 = get_lamda(de_de).select("trend").log().rename("lambda_AR1").toDouble()
+
+var lambdavar = get_lt_lambda(de_de).rename("lambda_Var").toDouble()
+
+///////////////////////
+var RH98 = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_rh-98-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_rh98","shan_rh98","sd_rh98"]).toDouble()
+var RH50 = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_rh-50-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_rh50","shan_rh50","sd_rh50"]).toDouble()
+var AGB = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_agbd-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_agb","shan_agb","sd_agb"]).toDouble()
+var FC = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_cover-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_cv","shan_cv","sd_cv"]).toDouble()
+var FHD = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_fhd-pai-1m-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_fhd","shan_fhd","sd_fhd"]).toDouble()
+var PAVD_High = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_pavd-top-frac_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_pavdtop","shan_pavdtop","sd_pavdtop"]).toDouble()
+var PAVD_Low = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_pavd-bot-frac_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_pavdbot","shan_pavdbot","sd_pavdbot"]).toDouble()
+var PAI = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_pai-a0_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_pai","shan_pai","sd_pai"]).toDouble()
+var RHVDR_High = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_rhvdr-t_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_rhvdrt","shan_rhvdrt","sd_rhvdrt"]).toDouble()
+var RHVDR_Median = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_rhvdr-m_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_rhvdrm","shan_rhvdrm","sd_rhvdrm"]).toDouble()
+var RHVDR_Low = ee.Image('LARSE/GEDI/GRIDDEDVEG_002/V1/6KM/gediv002_rhvdr-b_vf_20190417_20230316').select(["mean","shan","sd"]).rename(["mean_rhvdrb","shan_rhvdrb","sd_rhvdrb"]).toDouble()
+
+var all = lambdaar1.addBands(lambdavar).addBands(RH98).addBands(RH50).addBands(AGB).addBands(FC)
+.addBands(FHD).addBands(PAVD_High).addBands(PAVD_Low).addBands(PAI).addBands(RHVDR_High).addBands(RHVDR_Median).addBands(RHVDR_Low)
+
+//
+function local(image,band,aimband,window){
+
+var image = image
+
+var kernel = ee.Kernel.square({
+  radius: window,
+  units: 'pixels'
+});
+
+var corr = image.select([band, aimband])
+.reduceNeighborhood({
+  reducer: ee.Reducer.pearsonsCorrelation(),
+  kernel: kernel,
+});
+
+
+return corr
+
+}
+//////////////////////remove LULC change
+var lulc = ee.ImageCollection("MODIS/061/MCD12Q1").filterDate("2019-01-01","2023-01-01").median()
+.select("LC_Type1")
+ 
+var mask1 = lulc.neq(15).and(lulc.neq(16)).and(lulc.neq(17)).and(lulc.neq(13)).and(lulc.neq(11)).reproject({
+    crs: 'EPSG:4326',
+    scale: 6000
+  })
+
+//
+var lulc = ee.ImageCollection("MODIS/061/MCD12Q1")
+              .filterDate("2019-01-01", "2023-01-01")
+              .select('LC_Type1'); // 选择主要土地覆盖类型波段
+
+var mask2 = lulc.sum().divide(lulc.first()).eq(4).unmask(0).reproject({
+    crs: 'EPSG:4326',
+    scale: 6000
+  })
+
+var Average_ALL = all.updateMask(mask1).updateMask(mask2)
+
+/////////////--------------------------lambdaAR1
+//////////////////（1）
+var corr1 = local(Average_ALL,"lambda_AR1","mean_rh98",5).rename("R_AR1_rh98","P_AR1_rh98")
+var corr2 = local(Average_ALL,"lambda_AR1","mean_rh50",5).rename("R_AR1_rh50","P_AR1_rh50")
+var corr3 = local(Average_ALL,"lambda_AR1","mean_agb",5).rename("R_AR1_agb","P_AR1_agb")
+var corr4 = local(Average_ALL,"lambda_AR1","mean_cv",5).rename("R_AR1_cv","P_AR1_cv")
+var corr5 = local(Average_ALL,"lambda_AR1","mean_fhd",5).rename("R_AR1_fhd","P_AR1_fhd")
+var corr6 = local(Average_ALL,"lambda_AR1","mean_pavdtop",5).rename("R_AR1_pavdtop","P_AR1_pavdtop")
+var corr7 = local(Average_ALL,"lambda_AR1","mean_pavdbot",5).rename("R_AR1_pavdbot","P_AR1_pavdbot")
+var corr8 = local(Average_ALL,"lambda_AR1","mean_pai",5).rename("R_AR1_pai","P_AR1_pai")
+var corr9 = local(Average_ALL,"lambda_AR1","mean_rhvdrt",5).rename("R_AR1_rhvdrt","P_AR1_rhvdrt")
+var corr10 = local(Average_ALL,"lambda_AR1","mean_rhvdrm",5).rename("R_AR1_rhvdrm","P_AR1_rhvdrm")
+var corr11 = local(Average_ALL,"lambda_AR1","mean_rhvdrb",5).rename("R_AR1_rhvdrb","P_AR1_rhvdrb")
+
+var corr_all1 = corr1.addBands(corr2).addBands(corr3).addBands(corr4).addBands(corr5)
+.addBands(corr6).addBands(corr7).addBands(corr8).addBands(corr9).addBands(corr10).addBands(corr11).toDouble()
+
+var i = "_SIF_Relationwith_lambdaAR1_2019_2023_6km_R5pixels_LULCchange"
+
+Export.image.toAsset({image: corr_all1, description: "mean"+i,assetId: 'mean'+i, scale: 6000 ,maxPixels: 1e13});
+
+//////////////////（2）
+var corr1 = local(Average_ALL,"lambda_AR1","shan_rh98",5).rename("R_AR1_rh98","P_AR1_rh98")
+var corr2 = local(Average_ALL,"lambda_AR1","shan_rh50",5).rename("R_AR1_rh50","P_AR1_rh50")
+var corr3 = local(Average_ALL,"lambda_AR1","shan_agb",5).rename("R_AR1_agb","P_AR1_agb")
+var corr4 = local(Average_ALL,"lambda_AR1","shan_cv",5).rename("R_AR1_cv","P_AR1_cv")
+var corr5 = local(Average_ALL,"lambda_AR1","shan_fhd",5).rename("R_AR1_fhd","P_AR1_fhd")
+var corr6 = local(Average_ALL,"lambda_AR1","shan_pavdtop",5).rename("R_AR1_pavdtop","P_AR1_pavdtop")
+var corr7 = local(Average_ALL,"lambda_AR1","shan_pavdbot",5).rename("R_AR1_pavdbot","P_AR1_pavdbot")
+var corr8 = local(Average_ALL,"lambda_AR1","shan_pai",5).rename("R_AR1_pai","P_AR1_pai")
+var corr9 = local(Average_ALL,"lambda_AR1","shan_rhvdrt",5).rename("R_AR1_rhvdrt","P_AR1_rhvdrt")
+var corr10 = local(Average_ALL,"lambda_AR1","shan_rhvdrm",5).rename("R_AR1_rhvdrm","P_AR1_rhvdrm")
+var corr11 = local(Average_ALL,"lambda_AR1","shan_rhvdrb",5).rename("R_AR1_rhvdrb","P_AR1_rhvdrb")
+
+var corr_all2 = corr1.addBands(corr2).addBands(corr3).addBands(corr4).addBands(corr5)
+.addBands(corr6).addBands(corr7).addBands(corr8).addBands(corr9).addBands(corr10).addBands(corr11).toDouble()
+
+var i = "_SIF_Relationwith_lambdaAR1_2019_2023_6km_R5pixels_LULCchange"
+
+Export.image.toAsset({image: corr_all2, description: "shan"+i,assetId: 'shan'+i, scale: 6000 ,maxPixels: 1e13});
+
+//////////////////////---------------------lambdaVar
+//////////////////（1）
+var corr1 = local(Average_ALL,"lambda_Var","mean_rh98",5).rename("R_Var_rh98","P_Var_rh98")
+var corr2 = local(Average_ALL,"lambda_Var","mean_rh50",5).rename("R_Var_rh50","P_Var_rh50")
+var corr3 = local(Average_ALL,"lambda_Var","mean_agb",5).rename("R_Var_agb","P_Var_agb")
+var corr4 = local(Average_ALL,"lambda_Var","mean_cv",5).rename("R_Var_cv","P_Var_cv")
+var corr5 = local(Average_ALL,"lambda_Var","mean_fhd",5).rename("R_Var_fhd","P_Var_fhd")
+var corr6 = local(Average_ALL,"lambda_Var","mean_pavdtop",5).rename("R_Var_pavdtop","P_Var_pavdtop")
+var corr7 = local(Average_ALL,"lambda_Var","mean_pavdbot",5).rename("R_Var_pavdbot","P_Var_pavdbot")
+var corr8 = local(Average_ALL,"lambda_Var","mean_pai",5).rename("R_Var_pai","P_Var_pai")
+var corr9 = local(Average_ALL,"lambda_Var","mean_rhvdrt",5).rename("R_Var_rhvdrt","P_Var_rhvdrt")
+var corr10 = local(Average_ALL,"lambda_Var","mean_rhvdrm",5).rename("R_Var_rhvdrm","P_Var_rhvdrm")
+var corr11 = local(Average_ALL,"lambda_Var","mean_rhvdrb",5).rename("R_Var_rhvdrb","P_Var_rhvdrb")
+
+var corr_all3 = corr1.addBands(corr2).addBands(corr3).addBands(corr4).addBands(corr5)
+.addBands(corr6).addBands(corr7).addBands(corr8).addBands(corr9).addBands(corr10).addBands(corr11).toDouble()
+
+var i = "_SIF_Relationwith_lambdaVar_2019_2023_6km_R5pixels_LULCchange"
+
+Export.image.toAsset({image: corr_all3, description: "mean"+i,assetId: 'mean'+i, scale: 6000 ,maxPixels: 1e13});
+
+//////////////////（2）
+var corr1 = local(Average_ALL,"lambda_Var","shan_rh98",5).rename("R_Var_rh98","P_Var_rh98")
+var corr2 = local(Average_ALL,"lambda_Var","shan_rh50",5).rename("R_Var_rh50","P_Var_rh50")
+var corr3 = local(Average_ALL,"lambda_Var","shan_agb",5).rename("R_Var_agb","P_Var_agb")
+var corr4 = local(Average_ALL,"lambda_Var","shan_cv",5).rename("R_Var_cv","P_Var_cv")
+var corr5 = local(Average_ALL,"lambda_Var","shan_fhd",5).rename("R_Var_fhd","P_Var_fhd")
+var corr6 = local(Average_ALL,"lambda_Var","shan_pavdtop",5).rename("R_Var_pavdtop","P_Var_pavdtop")
+var corr7 = local(Average_ALL,"lambda_Var","shan_pavdbot",5).rename("R_Var_pavdbot","P_Var_pavdbot")
+var corr8 = local(Average_ALL,"lambda_Var","shan_pai",5).rename("R_Var_pai","P_Var_pai")
+var corr9 = local(Average_ALL,"lambda_Var","shan_rhvdrt",5).rename("R_Var_rhvdrt","P_Var_rhvdrt")
+var corr10 = local(Average_ALL,"lambda_Var","shan_rhvdrm",5).rename("R_Var_rhvdrm","P_Var_rhvdrm")
+var corr11 = local(Average_ALL,"lambda_Var","shan_rhvdrb",5).rename("R_Var_rhvdrb","P_Var_rhvdrb")
+
+var corr_all4 = corr1.addBands(corr2).addBands(corr3).addBands(corr4).addBands(corr5)
+.addBands(corr6).addBands(corr7).addBands(corr8).addBands(corr9).addBands(corr10).addBands(corr11).toDouble()
+
+var i = "_SIF_Relationwith_lambdaVar_2019_2023_6km_R5pixels_LULCchange"
+
+Export.image.toAsset({image: corr_all4, description: "shan"+i,assetId: 'shan'+i, scale: 6000 ,maxPixels: 1e13});
+
+///////////////////////////////compare the method1 and method2
+//method2
+var ecoRegions = ee.FeatureCollection('RESOLVE/ECOREGIONS/2017');
+var simplifiedEcoRegions = ecoRegions.map(function(feature) {
+  return feature.simplify({
+    maxError: 5000, // 例如，最大简化误差为1000米
+    // 如果需要，可以保留几何的拓扑结构
+    // preserveTopology: true
+  });
+});
+
+// Assuming you have already defined Average_ALL and other necessary variables
+
+// Step 1: Define the list of band pairs
+var bandPairs = ee.List([
+  ['lambda_Var', 'shan_rh98'],
+  ['lambda_Var', 'shan_rh50'],
+  ['lambda_Var', 'shan_agb'],
+  ['lambda_Var', 'shan_cv'],
+  ['lambda_Var', 'shan_fhd'],
+  ['lambda_Var', 'shan_pavdtop'],
+  ['lambda_Var', 'shan_pavdbot'],
+  ['lambda_Var', 'shan_pai'],
+  ['lambda_Var', 'shan_rhvdrt'],
+  ['lambda_Var', 'shan_rhvdrm'],
+  ['lambda_Var', 'shan_rhvdrb']
+]);
+
+// Step 2: Define the corre_region function (ensure it's included in your script)
+function corre_region(band1, band2) {
+  // Select the two bands from the image
+  var image = Average_ALL.select([band1, band2]);
+  
+  // Perform the reduction over the regions with Pearson's correlation
+  var correlation = image.reduceRegions({
+    collection: simplifiedEcoRegions,
+    reducer: ee.Reducer.pearsonsCorrelation(),
+    scale: 6000
+  }).select(['.*'], null, false);
+  
+  // Rename the correlation property to a combination of band names
+  var renamed = correlation.select(["correlation","p-value","ECO_ID"]).map(function(feature) {
+    return feature.set(band1 + "_" + band2+"_corr", feature.get("correlation"))
+    .set(band1 + "_" + band2+"_p", feature.get("p-value"));
+  });
+  
+  return renamed;
+}
+
+// Step 3: Function to compute correlation for each band pair
+var computeCorrelation = function(pair) {
+  pair = ee.List(pair); // Ensure the pair is treated as a list
+  var band1 = pair.get(0);
+  var band2 = pair.get(1);
+  return corre_region(band1, band2);
+};
+
+// Step 4: Map the computeCorrelation function over all band pairs
+var correlationsList = bandPairs.map(computeCorrelation);
+
+// Step 5: Flatten the list of FeatureCollections into a single FeatureCollection
+var allCorrelations = ee.FeatureCollection(correlationsList).flatten();
+
+// Optional: Inspect the results in the Console
+print('All Correlations:', allCorrelations);
+
+// Step 6: Export the combined correlation results
+var exportDescription = "shan_SIF_Relation_with_lambdaVar_2019_2023_6km_R5pixels_LULCchange_Method2";
+Export.table.toAsset({
+  collection: allCorrelations,
+  description: exportDescription,
+  assetId: 'shan_SIF_Relation_with_lambdaVar_2019_2023_6km_R5pixels_LULCchange_Method2',
+  // Optionally, specify additional export parameters like regions or file format
+});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
